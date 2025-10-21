@@ -1,36 +1,17 @@
 import wx
+import wx.dataview as dv  # Для TreeListCtrl
 import json
 import threading
 import time
-import re
 from loguru import logger
-
-# Коды событий для поиска
-wx.NewEventType()
-EVT_SEARCH_FIND = wx.NewEventType()
-EVT_SEARCH_FIND_NEXT = wx.NewEventType()
-EVT_SEARCH_FIND_ALL = wx.NewEventType()
-
-# wxPython EventBinder для наших новых событий
-EVT_SEARCH_FIND_EVT = wx.PyEventBinder(EVT_SEARCH_FIND, 1)
-EVT_SEARCH_FIND_NEXT_EVT = wx.PyEventBinder(EVT_SEARCH_FIND_NEXT, 1)
-EVT_SEARCH_FIND_ALL_EVT = wx.PyEventBinder(EVT_SEARCH_FIND_ALL, 1)
-
-
-class SearchEvent(wx.PyCommandEvent):
-    def __init__(self, event_type, id, text='', case_sensitive=False, whole_word=False):
-        super().__init__(event_type, id)
-        self.text = text
-        self.case_sensitive = case_sensitive
-        self.whole_word = whole_word
 
 
 class JsonViewerFrame(wx.Frame):
     def __init__(self, *args, **kw):
         super(JsonViewerFrame, self).__init__(*args, **kw)
 
-        self.SetTitle("JSON Viewer")
-        self.SetSize(800, 600)
+        self.SetTitle("JSON Viewer (Tree)")
+        self.SetSize(1000, 700)
         self.Centre()
 
         # Панель для размещения элементов
@@ -66,12 +47,12 @@ class JsonViewerFrame(wx.Frame):
         # Добавляем панель инструментов в основнойSizer
         main_sizer.Add(toolbar_sizer, 0, wx.EXPAND)
 
-        # Текстовое поле для отображения JSON
-        self.text_ctrl = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.HSCROLL)
-        # Устанавливаем моноширинный шрифт для лучшего форматирования
-        font = wx.Font(10, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL)
-        self.text_ctrl.SetFont(font)
-        main_sizer.Add(self.text_ctrl, 1, wx.EXPAND | wx.ALL, 5)
+        # TreeListCtrl для отображения JSON как дерева
+        self.tree_ctrl = dv.TreeListCtrl(panel, style=wx.BORDER_THEME | dv.TL_DEFAULT_STYLE)
+        self.tree_ctrl.AppendColumn("Key", width=200)
+        self.tree_ctrl.AppendColumn("Value", width=600)
+
+        main_sizer.Add(self.tree_ctrl, 1, wx.EXPAND | wx.ALL, 5)
 
         # Статусная строка
         self.CreateStatusBar()
@@ -87,9 +68,10 @@ class JsonViewerFrame(wx.Frame):
 
         # Инициализация переменных
         self.file_path = None
-        self.json_content = ""
+        self.json_data = None       # Хранит оригинальный Python-объект
         self.search_results = []
         self.current_search_index = -1
+        self.all_items_list = []    # Список всех элементов для быстрого поиска
 
         # Настройка горячих клавиш
         accel_entries = [
@@ -110,43 +92,87 @@ class JsonViewerFrame(wx.Frame):
             logger.info(f"Opening file: {pathname}")
             self.SetStatusText(f"Loading {pathname}...")
 
-            # Запускаем загрузку в отдельном потоке
-            threading.Thread(target=self.load_json, args=(pathname,), daemon=True).start()
+            # Запускаем загрузку и построение дерева в основном потоке, но с обновлениями интерфейса
+            self.load_and_build_tree(pathname)
 
-    def load_json(self, path):
-        """Метод для загрузки и парсинга JSON в отдельном потоке."""
+    def load_and_build_tree(self, path):
+        """Загружает JSON и строит дерево."""
         try:
             start_time = time.time()
             with open(path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            self.json_content = json.dumps(data, indent=2, ensure_ascii=False)
+                self.json_data = json.load(f)
             load_time = time.time() - start_time
             logger.info(f"JSON loaded successfully from {path} in {load_time:.2f} seconds.")
 
-            # Обновляем GUI в основном потоке
-            wx.CallAfter(self.display_json, path)
+            # Очищаем старое дерево и список элементов
+            self.tree_ctrl.DeleteAllItems()
+            self.all_items_list = []
+
+            # Получаем корневой элемент (обычно это просто контейнер)
+            root_item = self.tree_ctrl.GetRootItem()
+            if not root_item.IsOk():
+                # Создаем фиктивный корневой элемент, чтобы можно было добавлять дочерние
+                root_item = self.tree_ctrl.AddRoot("Root")
+                self.tree_ctrl.SetItemText(root_item, 1, "") # Значение корня пустое
+
+            # Рекурсивно заполняем дерево
+            self.populate_tree(self.json_data, root_item)
+
+            # Сворачиваем корень, если он не нужен
+            self.tree_ctrl.Collapse(root_item)
+
+            self.file_path = path
+            self.SetTitle(f"JSON Viewer - {self.file_path}")
+            self.SetStatusText(f"Loaded: {self.file_path} | Items: {len(self.all_items_list)}")
+
+            # Сбросить результаты поиска при загрузке нового файла
+            self.search_results = []
+            self.current_search_index = -1
+            self.current_search_text = ""
 
         except json.JSONDecodeError as e:
             error_msg = f"Error decoding JSON: {e}"
             logger.error(error_msg)
-            wx.CallAfter(wx.MessageBox, error_msg, "JSON Error", wx.OK | wx.ICON_ERROR, self)
-            wx.CallAfter(self.SetStatusText, "Error loading JSON file.")
+            wx.MessageBox(error_msg, "JSON Error", wx.OK | wx.ICON_ERROR, self)
+            self.SetStatusText("Error loading JSON file.")
         except Exception as e:
             error_msg = f"Error loading file: {e}"
             logger.error(error_msg)
-            wx.CallAfter(wx.MessageBox, error_msg, "File Error", wx.OK | wx.ICON_ERROR, self)
-            wx.CallAfter(self.SetStatusText, "Error loading file.")
+            wx.MessageBox(error_msg, "File Error", wx.OK | wx.ICON_ERROR, self)
+            self.SetStatusText("Error loading file.")
 
-    def display_json(self, path):
-        """Отображает форматированный JSON в текстовом поле."""
-        self.text_ctrl.SetValue(self.json_content)
-        self.file_path = path
-        self.SetTitle(f"JSON Viewer - {self.file_path}")
-        self.SetStatusText(f"Loaded: {self.file_path} | Size: {len(self.json_content)} chars")
+    def populate_tree(self, data, parent_item):
+        """Рекурсивно заполняет TreeListCtrl данными."""
+        if isinstance(data, dict):
+            for key, value in data.items():
+                # Добавляем узел для ключа-значения
+                item = self.tree_ctrl.AppendItem(parent_item, key)
+                # Если значение простое, выводим его в колонке "Value"
+                if isinstance(value, (str, int, float, bool)) or value is None:
+                    self.tree_ctrl.SetItemText(item, 1, str(value))
+                else:
+                    # Если значение сложное (dict/list), выводим тип
+                    self.tree_ctrl.SetItemText(item, 1, f"<{type(value).__name__}>")
+                    # Рекурсивно добавляем дочерние элементы
+                    self.populate_tree(value, item)
+                self.all_items_list.append(item)
 
-        # Сбросить результаты поиска при загрузке нового файла
-        self.search_results = []
-        self.current_search_index = -1
+        elif isinstance(data, list):
+            for i, value in enumerate(data):
+                # Используем индекс как "ключ"
+                key_str = f"[{i}]"
+                item = self.tree_ctrl.AppendItem(parent_item, key_str)
+                if isinstance(value, (str, int, float, bool)) or value is None:
+                    self.tree_ctrl.SetItemText(item, 1, str(value))
+                else:
+                    self.tree_ctrl.SetItemText(item, 1, f"<{type(value).__name__}>")
+                    self.populate_tree(value, item)
+                self.all_items_list.append(item)
+        # Для простых значений на верхнем уровне (хотя в JSON корень обычно dict или list)
+        else:
+            item = self.tree_ctrl.AppendItem(parent_item, "root_value")
+            self.tree_ctrl.SetItemText(item, 1, str(data))
+            self.all_items_list.append(item)
 
     def on_search_enter(self, event):
         """Обработка нажатия Enter в поле поиска."""
@@ -156,46 +182,55 @@ class JsonViewerFrame(wx.Frame):
         """Поиск следующего вхождения."""
         search_text = self.search_ctrl.GetValue()
         if not search_text:
-            self.text_ctrl.SetInsertionPoint(0) # Сбросить курсор
+            # Сбросить выделение, если поле пустое
+            self.tree_ctrl.Unselect()
+            self.current_search_index = -1
+            self.search_results = []
             return
 
         case_sensitive = self.case_sensitive_cb.GetValue()
 
-        # Если это новый текст поиска, или результаты пусты, инициируем новый поиск
-        if self.search_results == [] or search_text != self.current_search_text:
+        # Если это новый текст поиска, инициируем новый поиск
+        if search_text != self.current_search_text:
             self.current_search_text = search_text
-            self.find_all_occurrences(search_text, case_sensitive)
+            self.find_all_occurrences_in_tree(search_text, case_sensitive)
 
         if self.search_results:
             # Перейти к следующему результату
             self.current_search_index = (self.current_search_index + 1) % len(self.search_results)
-            start_pos, end_pos = self.search_results[self.current_search_index]
-            self.text_ctrl.SetSelection(start_pos, end_pos)
-            self.text_ctrl.ShowPosition(start_pos) # Прокрутить к позиции
+            found_item = self.search_results[self.current_search_index]
+            # Разворачиваем все родительские узлы
+            self.expand_item_to_root(found_item)
+            # Выделяем и прокручиваем к найденному элементу
+            self.tree_ctrl.Select(found_item)
+            self.tree_ctrl.EnsureVisible(found_item)
             self.SetStatusText(f"Found: {self.current_search_index + 1} of {len(self.search_results)}")
         else:
             self.SetStatusText("Not found")
+            self.tree_ctrl.Unselect()
 
-    def find_all_occurrences(self, search_text, case_sensitive):
-        """Находит все вхождения текста в содержимом."""
+    def find_all_occurrences_in_tree(self, search_text, case_sensitive):
+        """Находит все вхождения текста в ключах и значениях дерева."""
         self.search_results = []
-        content = self.text_ctrl.GetValue()
-        if not content or not search_text:
-            return
+        search_str = search_text if case_sensitive else search_text.lower()
 
-        # Подготовить строку для поиска
-        search_str = search_text
-        content_to_search = content
-        if not case_sensitive:
-            search_str = search_str.lower()
-            content_to_search = content_to_search.lower()
+        for item in self.all_items_list:
+            # Получаем текст ключа и значения
+            key_text = self.tree_ctrl.GetItemText(item, 0)
+            value_text = self.tree_ctrl.GetItemText(item, 1)
 
-        start = 0
-        while True:
-            pos = content_to_search.find(search_str, start)
-            if pos == -1:
-                break
-            self.search_results.append((pos, pos + len(search_text)))
-            start = pos + 1
+            search_key = key_text if case_sensitive else key_text.lower()
+            search_val = value_text if case_sensitive else value_text.lower()
 
-        logger.debug(f"Found {len(self.search_results)} occurrences for '{search_text}'")
+            # Проверяем, содержится ли искомый текст в ключе или значении
+            if search_str in search_key or search_str in search_val:
+                self.search_results.append(item)
+
+        logger.debug(f"Found {len(self.search_results)} matching items for '{search_text}'")
+
+    def expand_item_to_root(self, item):
+        """Рекурсивно разворачивает элемент и всех его родителей."""
+        parent = self.tree_ctrl.GetItemParent(item)
+        if parent.IsOk():
+            self.expand_item_to_root(parent)    # Сначала рекурсивно вверх
+        self.tree_ctrl.Expand(item)             # Потом разворачиваем текущий
